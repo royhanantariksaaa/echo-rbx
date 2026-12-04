@@ -5,7 +5,7 @@
     "ReplicatedStorage": {
       "Libraries": {
         "Echo": {
-          "$path": "."
+          "$path": "init.luau"
         }
       }
     }
