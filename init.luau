@@ -6,93 +6,42 @@
 	@module Echo
 	@within Echo
 
-	A lean, extremely fast, pure-Luau signal implementation.
-	Utilizes a doubly-linked list for O(1) connection/disconnection
-	and thread pooling for zero-yield instant execution.
-
-	Based on fast-signal patterns.
-
-	The public API is a single factory:
-
-	```lua
-	local Echo = require(ReplicatedStorage.Libraries.Echo)
-	local signal = Echo.new()  -- returns an Echo.Signal
-	```
-
-	Methods are lowercase (`:connect`, `:fire`, ...). PascalCase aliases exist
-	internally but are not exposed through the public export.
+	Ultra-lightweight Luau VM-optimized pure-Luau signal implementation.
+	- Array-only Signal (`table.create(2)`, 0 hash nodes).
+	- Array-only Connection (`self[1..5]` + single `connected` field, pooled freelist).
+	- Packed 0x bitflags in `self[1]`:
+	    0x01 (FLAG_ONCE)   : auto-disconnect before firing (0 wrapper closures on :once())
+	    0x02 (FLAG_THREAD) : `self[3]` is a raw coroutine thread (0 closures on :wait())
+	- Pre-warmed pooled runner thread for zero-yield, error-isolated execution.
 ]=]
 
---[=[
-	@class Connection
-
-	A handle to an active signal subscription, returned by `Signal:connect`
-	and `Signal:once`. Holds a `connected` flag and a `:disconnect()` method.
-]=]
 export type Connection<T... = ...any> = {
-	--[=[
-		Whether this connection is still active. Becomes `false` after
-		`:disconnect()` (or auto-disconnect from `:once`).
-	]=]
 	connected: boolean,
-	--[=[
-		Sever this subscription. Safe to call more than once. The handler
-		will not be invoked again after this returns.
-	]=]
 	disconnect: (self: Connection<T...>) -> (),
 }
 
---[=[
-	@class Signal
-	@within Echo
-
-	A pub/sub signal. Instances are created via `Echo.new()`. Handlers are
-	invoked with the variadic arguments passed to `:fire`.
-]=]
 export type Signal<T... = ...any> = {
-	--[=[
-		Subscribe a handler invoked on every `:fire`. The handler receives
-		whatever arguments are passed to `:fire`.
-
-		@param fn (...: T...) -> () -- handler called on each fire
-		@return Connection -- disconnect with `:disconnect()` to stop receiving
-	]=]
 	connect: (self: Signal<T...>, fn: (T...) -> ()) -> Connection<T...>,
-	--[=[
-		Subscribe a handler that auto-disconnects after its first invocation.
-
-		@param fn (...: T...) -> () -- handler called exactly once
-		@return Connection -- already-disconnected after the first fire
-	]=]
 	once: (self: Signal<T...>, fn: (T...) -> ()) -> Connection<T...>,
-	--[=[
-		Yield the calling thread until the next `:fire`.
-
-		@return ...: T... -- the arguments passed to the fire that resumed this thread
-	]=]
 	wait: (self: Signal<T...>) -> T...,
-	--[=[
-		Dispatch arguments to every connected handler.
-
-		Handlers run asynchronously on pooled threads via `task.spawn`: `:fire`
-		does not yield, and an error inside one handler does not propagate to
-		the caller or interrupt the other handlers. Note the pool reuses a
-		single runner thread, so a handler that re-enters `:fire` on the same
-		signal will reuse that thread mid-call.
-
-		@param ... T... -- values forwarded to every connected handler
-	]=]
 	fire: (self: Signal<T...>, T...) -> (),
-	--[=[
-		Disconnect every active handler. The signal itself remains usable.
-	]=]
 	disconnectAll: (self: Signal<T...>) -> (),
-	--[=[
-		Equivalent to `:disconnectAll()`. Provided for symmetry with the
-		`destroy` lifecycle convention. The signal should not be used afterward.
-	]=]
 	destroy: (self: Signal<T...>) -> (),
 }
+
+-- Signal array slots
+local S_HEAD = 1
+local S_TAIL = 2
+
+-- Connection array slots
+local C_FLAGS = 1
+local C_SIGNAL = 2
+local C_FN = 3
+local C_PREV = 4
+local C_NEXT = 5
+
+local FLAG_ONCE = 0x01
+local FLAG_THREAD = 0x02
 
 local freeRunnerThread: thread? = nil
 local freeConnection: any = nil
@@ -101,7 +50,6 @@ local function acquireRunnerThreadAndCallEventHandler(fn: (...any) -> (), ...)
 	local acquiredRunnerThread = freeRunnerThread
 	freeRunnerThread = nil
 	fn(...)
-	-- The handler finished running, this runner thread is free again.
 	freeRunnerThread = acquiredRunnerThread
 end
 
@@ -117,116 +65,115 @@ Connection.__index = Connection
 
 --[=[ Disconnect the connection from the signal. ]=]
 function Connection:disconnect()
-	if not self.connected then return end
+	if not self.connected then
+		return
+	end
 	self.connected = false
 
-	local signal = self._signal :: any
-	if not signal then return end
-
-	local selfAny = self :: any
-
-	-- Remove from linked list
-	if signal._head == self then
-		signal._head = selfAny._next
-	else
-		if selfAny._prev then selfAny._prev._next = selfAny._next end
-	end
-	
-	if signal._tail == self then
-		signal._tail = selfAny._prev
-	else
-		if selfAny._next then selfAny._next._prev = selfAny._prev end
+	local signal = self[C_SIGNAL]
+	if signal == nil then
+		return
 	end
 
-	-- Clear payload data
-	self._signal = nil
-	self._fn = nil
-	self._prev = nil
-	
-	-- Connection pooling
-	self._next = freeConnection
+	local prev = self[C_PREV]
+	local nextNode = self[C_NEXT]
+
+	if signal[S_HEAD] == self then
+		signal[S_HEAD] = nextNode
+	elseif prev ~= nil then
+		prev[C_NEXT] = nextNode
+	end
+
+	if signal[S_TAIL] == self then
+		signal[S_TAIL] = prev
+	elseif nextNode ~= nil then
+		nextNode[C_PREV] = prev
+	end
+
+	self[C_FLAGS] = 0
+	self[C_SIGNAL] = nil
+	self[C_FN] = nil
+	self[C_PREV] = nil
+	self[C_NEXT] = freeConnection
 	freeConnection = self
 end
 
 local Signal = {}
 Signal.__index = Signal
 
+local function appendNode(self: any, fnOrThread: any, flags: number)
+	local connection: any
+	if freeConnection ~= nil then
+		connection = freeConnection
+		freeConnection = connection[C_NEXT]
+		connection.connected = true
+		connection[C_FLAGS] = flags
+		connection[C_SIGNAL] = self
+		connection[C_FN] = fnOrThread
+		connection[C_PREV] = nil
+		connection[C_NEXT] = nil
+	else
+		connection = table.create(5)
+		connection[C_FLAGS] = flags
+		connection[C_SIGNAL] = self
+		connection[C_FN] = fnOrThread
+		connection.connected = true
+		setmetatable(connection, Connection)
+	end
+
+	local tail = self[S_TAIL]
+	if tail ~= nil then
+		tail[C_NEXT] = connection
+		connection[C_PREV] = tail
+		self[S_TAIL] = connection
+	else
+		self[S_HEAD] = connection
+		self[S_TAIL] = connection
+	end
+
+	return connection
+end
+
 --[=[ Constructs a new Echo Signal. Public entry point: `Echo.new()`. ]=]
 function Signal.new<T...>(): Signal<T...>
-	return setmetatable({
-		_head = nil,
-		_tail = nil,
-	}, Signal) :: any
+	return setmetatable(table.create(2), Signal) :: any
 end
 
 --[=[ Connects a handler function to this signal. ]=]
 function Signal:connect(fn: (...any) -> ())
-	local connection
-	if freeConnection then
-		connection = freeConnection
-		freeConnection = connection._next
-		
-		connection.connected = true
-		connection._signal = self
-		connection._fn = fn
-		connection._prev = nil
-		connection._next = nil
-		setmetatable(connection, Connection)
-	else
-		connection = setmetatable({
-			connected = true,
-			_signal = self,
-			_fn = fn,
-			_prev = nil,
-			_next = nil,
-		}, Connection)
-	end
-
-	-- Append to tail
-	if self._tail then
-		self._tail._next = connection
-		connection._prev = self._tail
-		self._tail = connection
-	else
-		self._head = connection
-		self._tail = connection
-	end
-
-	return connection
+	return appendNode(self, fn, 0)
 end
 
---[=[ Connects a handler function that auto-disconnects after the first fire. ]=]
+--[=[ Connects a handler function that auto-disconnects before its first invocation (0 wrapper closures). ]=]
 function Signal:once(fn: (...any) -> ())
-	local connection
-	local done = false
-	connection = self:connect(function(...)
-		if done then return end
-		done = true
-		connection:disconnect()
-		fn(...)
-	end)
-	return connection
+	return appendNode(self, fn, FLAG_ONCE)
 end
 
---[=[ Yields the current thread until the next fire; returns the fire arguments. ]=]
+--[=[ Yields the current thread until the next fire; returns the fire arguments (0 wrapper closures). ]=]
 function Signal:wait()
-	local thread = coroutine.running()
-	self:once(function(...)
-		task.spawn(thread, ...)
-	end)
+	appendNode(self, coroutine.running(), bit32.bor(FLAG_ONCE, FLAG_THREAD))
 	return coroutine.yield()
 end
 
 --[=[ Dispatches to all handlers. Each runs on a pooled task.spawn thread: non-yielding, error-isolated. ]=]
 function Signal:fire(...)
-	local item = self._head
-	while item do
-		local nextItem = item._next
+	local item = self[S_HEAD]
+	while item ~= nil do
+		local nextItem = item[C_NEXT]
 		if item.connected then
-			if not freeRunnerThread then
-				freeRunnerThread = coroutine.create(runEventHandlerInFreeThread)
+			local flags = item[C_FLAGS]
+			local target = item[C_FN]
+			if bit32.btest(flags, FLAG_ONCE) then
+				item:disconnect()
 			end
-			task.spawn(freeRunnerThread :: thread, item._fn, ...)
+			if bit32.btest(flags, FLAG_THREAD) then
+				task.spawn(target :: thread, ...)
+			else
+				if freeRunnerThread == nil then
+					freeRunnerThread = coroutine.create(runEventHandlerInFreeThread)
+				end
+				task.spawn(freeRunnerThread :: thread, target, ...)
+			end
 		end
 		item = nextItem
 	end
@@ -234,24 +181,20 @@ end
 
 --[=[ Disconnects all current connections. ]=]
 function Signal:disconnectAll()
-	local item = self._head
-	while item do
+	local item = self[S_HEAD]
+	while item ~= nil do
 		item.connected = false
-		local nextItem = item._next
-		
-		local itemAny = item :: any
-		itemAny._signal = nil
-		itemAny._fn = nil
-		itemAny._prev = nil
-		
-		itemAny._next = freeConnection :: any
-		freeConnection = item :: any
-		
+		local nextItem = item[C_NEXT]
+		item[C_FLAGS] = 0
+		item[C_SIGNAL] = nil
+		item[C_FN] = nil
+		item[C_PREV] = nil
+		item[C_NEXT] = freeConnection
+		freeConnection = item
 		item = nextItem
 	end
-	local selfAny = self :: any
-	selfAny._head = nil
-	selfAny._tail = nil
+	self[S_HEAD] = nil
+	self[S_TAIL] = nil
 end
 
 --[=[ Destroys the signal. Equivalent to :disconnectAll(); do not use afterward. ]=]
@@ -268,5 +211,5 @@ Signal.DisconnectAll = Signal.disconnectAll
 Signal.Destroy = Signal.destroy
 
 return {
-	new = Signal.new
+	new = Signal.new,
 }
